@@ -175,11 +175,11 @@ jobs:
           - `frida-tools==14.11.0`（官方原版即可，无需修改宿主机任何文件）
           EOF
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-android/*.xz dist-android/SHA256SUMS --clobber
-            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" dist-android/*.xz dist-android/SHA256SUMS --clobber
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --notes-file release-notes.md
           else
-            gh release create "$RELEASE_TAG" dist-android/*.xz dist-android/SHA256SUMS \
+            gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" dist-android/*.xz dist-android/SHA256SUMS \
               --title "rusda ${RELEASE_TAG} (Android Plan-C)" \
               --notes-file release-notes.md
           fi

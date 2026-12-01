@@ -1,0 +1,185 @@
+name: Build & Release rusda 17.15.0 (Android All Arches)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag"
+        required: true
+        default: "17.15.0-stealth.1"
+      frida_tag:
+        description: "Upstream Frida git tag"
+        required: true
+        default: "17.15.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build android-${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, arm, x86_64, x86]
+
+    steps:
+      - name: Checkout rusda fork
+        uses: actions/checkout@v4
+        with:
+          path: rusda
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies (including lief for topatch.py)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bison flex python3 python3-pip xz-utils binutils unzip curl git nodejs npm
+          python3 -m pip install --break-system-packages -q lief
+          python3 -c "import lief; print('lief version:', lief.__version__)"
+
+      - name: Download & verify Android NDK r29
+        run: |
+          curl -fSL -o /tmp/android-ndk-r29-linux.zip \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          echo "87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b  /tmp/android-ndk-r29-linux.zip" | sha1sum -c -
+          unzip -q /tmp/android-ndk-r29-linux.zip -d /tmp
+          rm -f /tmp/android-ndk-r29-linux.zip
+          echo "ANDROID_NDK_ROOT=/tmp/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: Clone Frida ${{ inputs.frida_tag || '17.15.0' }} & apply rusda Plan-C patches
+        run: |
+          FRIDA_TAG="${{ inputs.frida_tag || '17.15.0' }}"
+          git clone --recurse-submodules --shallow-submodules --depth 1 -b "$FRIDA_TAG" \
+            https://github.com/frida/frida.git frida-src
+
+          cd frida-src
+          git apply --exclude=releng "$GITHUB_WORKSPACE/rusda/17.15.0/patches/deliver/superrepo.patch"
+          (cd subprojects/frida-core && git apply "$GITHUB_WORKSPACE/rusda/17.15.0/patches/deliver/frida-core.patch")
+          (cd subprojects/frida-gum  && git apply "$GITHUB_WORKSPACE/rusda/17.15.0/patches/deliver/frida-gum.patch")
+          (cd subprojects/frida-gum  && git diff --stat)
+
+      - name: Configure, compile, and package android-${{ matrix.arch }}
+        run: |
+          ARCH="${{ matrix.arch }}"
+          cd frida-src
+          VERSION="$(python3 releng/frida_version.py | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?' | head -1)"
+          VERSION="${VERSION:-17.15.0}"
+          echo "[*] Building rusda ${VERSION} for android-${ARCH}"
+
+          PREFIX="$GITHUB_WORKSPACE/staging-${ARCH}"
+          OUT_DIR="$GITHUB_WORKSPACE/dist-${ARCH}"
+          mkdir -p "build-android-${ARCH}" "$OUT_DIR"
+
+          cd "build-android-${ARCH}"
+          ../configure \
+            --prefix="$PREFIX" \
+            --host="android-${ARCH}" \
+            --enable-server \
+            --enable-gadget \
+            --enable-inject
+
+          make -j"$(nproc)"
+          make install
+
+          case "$ARCH" in
+            arm)    EXPECT="ARM";         BITS=32 ;;
+            arm64)  EXPECT="AArch64";     BITS=64 ;;
+            x86)    EXPECT="Intel 80386"; BITS=32 ;;
+            x86_64) EXPECT="X86-64";      BITS=64 ;;
+          esac
+
+          assert_arch() {
+            local f="$1"
+            local m
+            m="$(readelf -h "$f" | sed -n 's/.*Machine:[[:space:]]*//p')"
+            case "$m" in
+              *"$EXPECT"*) echo "  [ok] $(basename "$f") -> $m" ;;
+              *) echo "  [ERROR] $(basename "$f") expected '$EXPECT', got '$m'" >&2; exit 1 ;;
+            esac
+          }
+
+          if [ -f "$PREFIX/bin/rusda-server" ]; then
+            assert_arch "$PREFIX/bin/rusda-server"
+            xz -c -T0 "$PREFIX/bin/rusda-server" > "${OUT_DIR}/rusda-server-${VERSION}-android-${ARCH}.xz"
+          fi
+
+          if [ -f "$PREFIX/bin/rusda-inject" ]; then
+            assert_arch "$PREFIX/bin/rusda-inject"
+            xz -c -T0 "$PREFIX/bin/rusda-inject" > "${OUT_DIR}/rusda-inject-${VERSION}-android-${ARCH}.xz"
+          fi
+
+          GADGET="$(find "$PREFIX/lib" -path "*/${BITS}/rusda-gadget.so" 2>/dev/null | head -1)"
+          if [ -n "$GADGET" ] && [ -f "$GADGET" ]; then
+            assert_arch "$GADGET"
+            xz -c -T0 "$GADGET" > "${OUT_DIR}/rusda-gadget-${VERSION}-android-${ARCH}.so.xz"
+          fi
+
+          ls -lh "$OUT_DIR"
+
+      - name: Upload android-${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist-${{ matrix.arch }}/*.xz
+          retention-days: 7
+
+  release:
+    name: Verify & Publish Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout rusda fork
+        uses: actions/checkout@v4
+        with:
+          path: rusda
+
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Merge, verify patches, and compute SHA256SUMS
+        run: |
+          mkdir -p dist-android
+          find artifacts -name '*.xz' -exec cp {} dist-android/ \;
+          ls -lh dist-android/
+          python3 rusda/17.15.0/tools/verify-patch.py dist-android
+          (cd dist-android && sha256sum *.xz | sort -k2 > SHA256SUMS)
+          cat dist-android/SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || '17.15.0-stealth.1' }}
+        run: |
+          cat << 'EOF' > release-notes.md
+          ## rusda 17.15.0-stealth.1 (Android 全架构 Plan-C 增强版)
+
+          基于上游 `taisuii/rusda` `17.15.0`（对齐官方 `frida==17.15.0` / `frida-tools==14.11.0`），在 `frida-gum` 中新增两项 Android 通用底层隐身与兼容性修复：
+
+          1. **消除 `/proc/self/maps` 重复只读文件映射（`gum/gumelfmodule.c`）**
+             - Android 下将 `g_mapped_file_new`（`mmap` 文件映射）替换为 `g_file_get_contents` + `g_bytes_new_take`（读入匿名堆并立即 `close(fd)`）；
+             - 彻底消除 `/proc/self/maps` 低地址重复出现的 `/apex/com.android.runtime/bin/linker64` / `libart.so` 只读副本映射，根治娜迦壳等解析 `/proc/self/maps` 首条 `linker64` 基址导致的 `SIGSEGV`，同时去除隐蔽重复映射特征。
+          2. **默认跳过对 `libart.so` `ArtMethod::PrettyMethod` 的 Inline Hook（`gum/guminterceptor.c`）**
+             - 宿主机 `frida-java-bridge` 初始化时为兼容老 ART Bug 无条件 Hook `ArtMethod::PrettyMethod`，会在函数头写入 `0x58000050 (LDR X16, #8)` 触发商业壳同步查杀；
+             - 在 `gum_interceptor_attach` 入口通过 `dladdr` 精确匹配 `libart.so` 中的 3 个 `PrettyMethod` 符号入口，默认静默返回 `GUM_ATTACH_OK` 不改写代码页（如需调试 ART，可设置环境变量 `RUSDA_ALLOW_PRETTY_METHOD_HOOK=1` 放行）。
+
+          ### 宿主机版本对齐
+          - `frida==17.15.0`
+          - `frida-tools==14.11.0`（官方原版即可，无需修改宿主机任何文件）
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-android/*.xz dist-android/SHA256SUMS --clobber
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" dist-android/*.xz dist-android/SHA256SUMS \
+              --title "rusda ${RELEASE_TAG} (Android Plan-C)" \
+              --notes-file release-notes.md
+          fi

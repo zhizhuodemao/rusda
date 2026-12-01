@@ -11,6 +11,97 @@ index 58e83a9..b838544 100644
  
  #if defined (HAVE_LINUX) && defined (HAVE_GLIBC)
    gum_libdl_prevent_unload ();
+diff --git a/gum/gumelfmodule.c b/gum/gumelfmodule.c
+index 29f8a57..55765ff 100644
+--- a/gum/gumelfmodule.c
++++ b/gum/gumelfmodule.c
+@@ -559,6 +559,16 @@ gum_elf_module_load (GumElfModule * self,
+ #endif
+     if (!gum_maybe_extract_from_apk (self->source_path, &self->file_bytes))
+     {
++#ifdef HAVE_ANDROID
++      gchar * contents = NULL;
++      gsize length = 0;
++
++      if (g_file_get_contents (self->source_path, &contents, &length, &local_error))
++      {
++        self->file_bytes = g_bytes_new_take (contents, length);
++      }
++      else
++#else
+       GMappedFile * file;
+       gconstpointer data;
+       gsize size;
+@@ -577,6 +587,7 @@ gum_elf_module_load (GumElfModule * self,
+         self->file_mapped_range = r;
+       }
+       else
++#endif
+       {
+         if (self->source_mode == GUM_ELF_SOURCE_MODE_OFFLINE)
+           goto unable_to_open;
+diff --git a/gum/guminterceptor.c b/gum/guminterceptor.c
+index 1365f94..29047df 100644
+--- a/gum/guminterceptor.c
++++ b/gum/guminterceptor.c
+@@ -22,6 +22,9 @@
+ #ifdef HAVE_DARWIN
+ # include <mach/mach.h>
+ #endif
++#ifdef HAVE_ANDROID
++# include <dlfcn.h>
++#endif
+ 
+ #ifdef HAVE_MIPS
+ # define GUM_INTERCEPTOR_CODE_SLICE_SIZE 1024
+@@ -543,6 +546,35 @@ gum_interceptor_set_default_options (GumInterceptor * self,
+  * Returns: %GUM_ATTACH_OK on success, or another [enum@Gum.AttachReturn]
+  *   describing why the function could not be instrumented
+  */
++#ifdef HAVE_ANDROID
++static gboolean
++gum_interceptor_should_skip_android_art_pretty_method (gpointer target)
++{
++  Dl_info info;
++  const gchar * allow;
++
++  if (target == NULL)
++    return FALSE;
++
++  allow = g_getenv ("RUSDA_ALLOW_PRETTY_METHOD_HOOK");
++  if (allow != NULL && allow[0] == '1')
++    return FALSE;
++
++  if (!dladdr (target, &info) || info.dli_fname == NULL || info.dli_sname == NULL)
++    return FALSE;
++
++  if (info.dli_saddr != target)
++    return FALSE;
++
++  if (strstr (info.dli_fname, "libart.so") == NULL)
++    return FALSE;
++
++  return strcmp (info.dli_sname, "_ZN3art9ArtMethod12PrettyMethodEb") == 0 ||
++      strcmp (info.dli_sname, "_ZN3art12PrettyMethodEPNS_9ArtMethodEb") == 0 ||
++      strcmp (info.dli_sname, "_ZN3art12PrettyMethodEPNS_6mirror9ArtMethodEb") == 0;
++}
++#endif
++
+ GumAttachReturn
+ gum_interceptor_attach (GumInterceptor * self,
+                         gpointer target,
+@@ -557,6 +589,11 @@ gum_interceptor_attach (GumInterceptor * self,
+   if (options == NULL)
+     options = &default_options;
+ 
++#ifdef HAVE_ANDROID
++  if (gum_interceptor_should_skip_android_art_pretty_method (target))
++    return GUM_ATTACH_OK;
++#endif
++
+   gum_interceptor_ignore_current_thread (self);
+   GUM_INTERCEPTOR_LOCK (self);
+   gum_interceptor_transaction_begin (&self->current_transaction);
 diff --git a/tests/core/mapper.c b/tests/core/mapper.c
 index 39407f0..a974086 100644
 --- a/tests/core/mapper.c

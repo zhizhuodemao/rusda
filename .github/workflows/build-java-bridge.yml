@@ -1,0 +1,138 @@
+name: Build Patched frida-java-bridge (v7.1.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bridge_tag:
+        description: "Upstream frida-java-bridge git tag"
+        required: true
+        default: "v7.1.0"
+      asset_name:
+        description: "Output JS filename"
+        required: true
+        default: "frida-java-bridge-7.1.0-fix.1.js"
+      release_tag:
+        description: "Optional GitHub Release tag to attach asset + sha256 to (empty to skip upload)"
+        required: false
+        default: "17.15.0-stealth.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-java-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rusda patches
+        uses: actions/checkout@v4
+        with:
+          path: rusda
+
+      - name: Checkout upstream frida-java-bridge
+        uses: actions/checkout@v4
+        with:
+          repository: frida/frida-java-bridge
+          ref: ${{ inputs.bridge_tag }}
+          path: frida-java-bridge
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply v7.1.0 defensive patch
+        working-directory: frida-java-bridge
+        run: |
+          git apply ../rusda/17.15.0/patches/bridge/frida-java-bridge-v7.1.0.patch
+          git diff --stat
+
+      - name: Bundle java.js with official frida-tools Rollup settings
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          mkdir -p builder dist
+          cat > builder/package.json <<'EOF'
+          {
+            "name": "build-java-bridge",
+            "version": "1.0.0",
+            "type": "module",
+            "devDependencies": {
+              "@frida/rollup-plugin-node-polyfills": "^3.0.1",
+              "@rollup/plugin-node-resolve": "^16.0.1",
+              "@rollup/plugin-terser": "^0.4.4",
+              "rollup": "^4.41.0"
+            }
+          }
+          EOF
+          cat > builder/rollup.config.mjs <<'EOF'
+          import polyfills from "@frida/rollup-plugin-node-polyfills";
+          import terser from "@rollup/plugin-terser";
+          import resolve from "@rollup/plugin-node-resolve";
+          import path from "node:path";
+
+          export default {
+            input: path.resolve("../frida-java-bridge/index.js"),
+            output: {
+              file: path.resolve("../dist", process.env.ASSET_NAME),
+              format: "iife",
+              name: "bridge",
+              generatedCode: {
+                preset: "es2015",
+              },
+              strict: false,
+            },
+            plugins: [
+              polyfills(),
+              resolve(),
+              terser({ ecma: 2022 }),
+            ],
+          };
+          EOF
+          cd builder
+          npm install --no-audit --no-fund
+          npx rollup -c rollup.config.mjs
+
+      - name: Verify bundle markers and generate SHA-256
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib, sys
+          name = os.environ["ASSET_NAME"]
+          p = pathlib.Path("dist") / name
+          s = p.read_text(encoding="utf-8")
+          checks = {
+              "iife_bridge_header": s.startswith("var bridge="),
+              "v7_1_0_skip_finish_setup": "_ZN12openjdkjvmti12DeoptManager11FinishSetupEv" in s,
+              "v7_1_0_linear_alloc_clone": "CreateCalleeSaveMethod" in s,
+              "fix_dlsym_null_guard": "isNull()&&" in s or "isNull() &&" in s,
+              "fix_find_symbol_fallback": "findSymbolByName" in s,
+              "fix_error_ptr_3x": "3*" in s,
+          }
+          for k, v in checks.items():
+              print(f"  [{ 'OK' if v else 'FAIL' }] {k}")
+          if not all(checks.values()):
+              sys.exit(1)
+          sha = hashlib.sha256(p.read_bytes()).hexdigest()
+          (pathlib.Path("dist") / f"{name}.sha256").write_text(f"{sha}  {name}\n", encoding="utf-8")
+          print(f"SHA256: {sha}  {name} ({p.stat().st_size} bytes)")
+          PY
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.asset_name }}
+          path: dist/*
+
+      - name: Attach to GitHub Release (if release_tag specified)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            "dist/$ASSET_NAME" \
+            "dist/${ASSET_NAME}.sha256" \
+            -R "$GITHUB_REPOSITORY" \
+            --clobber
